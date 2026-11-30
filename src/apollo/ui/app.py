@@ -1,11 +1,12 @@
 """Streamlit dashboard for Apollo chat, citations, telemetry, and officer review."""
 
 from __future__ import annotations
+
 from typing import Any
 
 import streamlit as st
 
-from apollo.agents.session import(
+from apollo.agents.session import (
     ApolloSession,
     PendingAction,
     Turn,
@@ -14,11 +15,66 @@ from apollo.agents.session import(
     reject,
     respond,
 )
-
 from apollo.middleware import redact_text
 
+# Light surface, dark text, and wrapping so long legal rows and tool arguments stay in frame.
+PAGE_CSS = """
+<style>
+  [data-testid="stAppViewContainer"],
+  [data-testid="stHeader"] {
+    background: #ffffff;
+    color: #1f2937;
+  }
+  [data-testid="stSidebar"] {
+    background: #f5f7fa;
+    color: #1f2937;
+  }
+  [data-testid="stChatMessage"],
+  [data-testid="stMarkdownContainer"],
+  [data-testid="stCaptionContainer"],
+  p, li, label, span {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  [data-testid="stMarkdownContainer"] table {
+    display: table;
+    width: 100%;
+    max-width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+  }
+  [data-testid="stMarkdownContainer"] th,
+  [data-testid="stMarkdownContainer"] td {
+    white-space: normal !important;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    vertical-align: top;
+  }
+  pre, code {
+    white-space: pre-wrap !important;
+    word-break: break-word;
+    max-width: 100%;
+  }
+</style>
+"""
+
+SUBAGENT_LABELS = {
+    "traffic_fine_specialist": "Traffic Fine Specialist",
+    "crime_statistics_analyst": "Crime Statistics Analyst",
+    "ask_traffic_specialist": "Traffic Fine Specialist",
+    "ask_crime_analyst": "Crime Statistics Analyst",
+}
+
+DECISION_BUTTONS = (
+    ("approve", "Approve"),
+    ("edit", "Edit"),
+    ("reject", "Reject"),
+    ("respond", "Respond"),
+)
+
+
 def coerce_value(original: Any, text: str) -> Any:
-    # In order to keep the edited tool arguments in their original simple type.
+    """Keep an edited tool argument in the simple type the tool expects."""
     if original is None and not text.strip():
         return None
     if isinstance(original, bool):
@@ -29,15 +85,126 @@ def coerce_value(original: Any, text: str) -> Any:
         return float(text)
     return text
 
+
+def build_decision(
+    choice: str | None,
+    action: PendingAction,
+    args: dict[str, Any],
+    reason: str,
+    response: str,
+) -> dict[str, Any]:
+    """Turn one button choice into the decision ApolloSession.review expects."""
+    if choice not in action.allowed_decisions:
+        raise ValueError(f"Choose a decision for {action.name}.")
+    if choice == "approve":
+        return approve()
+    if choice == "edit":
+        return edit(action.name, args)
+    if choice == "reject":
+        if not reason.strip():
+            raise ValueError(f"Enter a reason before rejecting {action.name}.")
+        return reject(reason)
+    if not response.strip():
+        raise ValueError(f"Enter a message before responding to {action.name}.")
+    return respond(response)
+
+
+def subagent_label(name: str) -> str:
+    return SUBAGENT_LABELS.get(name, name.replace("_", " "))
+
+
+def reasoning_steps(entry: dict[str, Any]) -> list[str]:
+    """Coordinator steps, then the work that stayed inside each specialist."""
+    steps: list[str] = []
+    for name in entry.get("tool_calls") or []:
+        if name in {"ask_traffic_specialist", "ask_crime_analyst"}:
+            steps.append(
+                f"Delegated to the {subagent_label(name)}. "
+                "That specialist's tool outputs stay out of this conversation."
+            )
+        else:
+            steps.append(f"Called {name}.")
+    for item in entry.get("delegations") or []:
+        tools = ", ".join(item.get("tool_calls") or []) or "no further tools"
+        kept = item.get("quarantined_messages", 0)
+        steps.append(
+            f"{subagent_label(item['subagent'])} worked in a fresh context "
+            f"({tools}; {kept} messages kept private)."
+        )
+    return steps
+
+
+def middleware_label(event: dict[str, Any]) -> str:
+    label = str(event.get("middleware") or "Middleware")
+    if label == "PII":
+        kinds = ", ".join(event.get("redacted") or [])
+        return f"PII redacted: {kinds}" if kinds else "PII redacted"
+    if label == "HumanInTheLoopMiddleware":
+        decision = event.get("decision") or "paused"
+        tool = event.get("tool") or "action"
+        return f"Officer review {decision}: {tool}"
+    if event.get("tool"):
+        return f"{label}: {event['tool']}"
+    if event.get("subagent"):
+        return f"{label} ({subagent_label(str(event['subagent']))})"
+    return label
+
+
+def citation_label(citation: dict[str, Any]) -> str:
+    label = str(citation.get("source") or "Source")
+    page = citation.get("page")
+    rank = citation.get("rank")
+    score = citation.get("score")
+    pipeline = citation.get("pipeline")
+    if page:
+        label += f", p. {page}"
+    if rank:
+        label += f", rank {rank}"
+    if score is not None:
+        label += f", similarity {float(score):.2f}"
+    if pipeline:
+        label += f", {pipeline}"
+    return label
+
+
+def middleware_color(event: dict[str, Any]) -> str:
+    if event.get("middleware") == "HumanInTheLoopMiddleware" and event.get("decision") == "reject":
+        return "red"
+    if event.get("middleware") == "HumanInTheLoopMiddleware" and event.get("decision") == "approve":
+        return "green"
+    return "orange"
+
+
+def render_badges(entry: dict[str, Any]) -> None:
+    """One badge group each for delegation, middleware, and retrieved sources."""
+    delegations = entry.get("delegations") or []
+    if delegations:
+        for item in delegations:
+            st.badge(subagent_label(item["subagent"]), color="blue")
+    else:
+        st.badge("No delegation", color="gray")
+    events = entry.get("middleware") or []
+    if events:
+        for event in events:
+            st.badge(middleware_label(event), color=middleware_color(event))
+    else:
+        st.badge("No middleware event", color="gray")
+    citations = entry.get("citations") or []
+    if citations:
+        for citation in citations:
+            st.badge(citation_label(citation), color="green")
+    else:
+        st.badge("No citations", color="gray")
+
+
 def turn_entry(turn: Turn) -> dict[str, Any]:
-    # This is to save the visible answer and its activity metadata in chat history.
+    """Save the visible answer and its activity metadata in chat history."""
     if turn.answer:
         content = turn.answer
     elif turn.awaiting_review:
-        content = "⏳ This request is waiting for officer review."
+        content = "This request is waiting for officer review."
     else:
-        content = "⚠️ This turn ended without a text answer."
-
+        content = "This turn ended without a text answer."
     return {
         "role": "assistant",
         "content": content,
@@ -47,67 +214,33 @@ def turn_entry(turn: Turn) -> dict[str, Any]:
         "citations": turn.citations,
     }
 
-def render_entry(entry :dict[str, Any]) -> None:
+
+def render_entry(entry: dict[str, Any]) -> None:
     with st.chat_message(entry["role"]):
+        if entry["role"] == "assistant":
+            render_badges(entry)
+            steps = reasoning_steps(entry)
+            if steps:
+                st.markdown("**Reasoning**")
+                for number, step in enumerate(steps, start=1):
+                    st.markdown(f"{number}. {step}")
         st.markdown(entry["content"])
 
-        if (
-            entry.get("tool_calls")
-            or entry.get("delegations")
-            or entry.get("middleware")
-        ):
-            with st.expander("Activity"):
-                # Tool activity will be shown without exposing the agent's private reasoning.
-                for tool_name in entry.get("tool_calls", []):
-                    st.write(f"Tool called: `{tool_name}`")
 
-                for item in entry.get("delegations", []):
-                    tools = ", ".join(item.get("tool_calls", [])) or "none"
-                    st.write(
-                        f"Delegated to **{item['subagent']}** "
-                        f"(tools: {tools}; "
-                        f"{item.get('quarantined_messages', 0)} messages kept private)"
-                    )
-                for event in entry.get("middleware", []):
-                    label = event["middleware"]
-                    if label == "PII":
-                        kinds = ", ".join(event.get("redacted", []))
-                        st.write(f"**PII redacted**: {kinds or 'sensitive data'}")
-                    elif label == "HumanInTheLoopMiddleware":
-                        st.write(
-                            f"**Officer review**: {event.get('decision')} "
-                            f"`{event.get('tool')}`"
-                        )
-                    else:
-                        st.write(f"**{label}**")
+def argument_table(args: dict[str, Any]) -> None:
+    """Show proposed tool arguments in a table that wraps inside the panel."""
+    lines = ["| Argument | Proposed value |", "|---|---|"]
+    for name, value in args.items():
+        shown = "" if value is None else str(value).replace("|", "\\|").replace("\n", " ")
+        lines.append(f"| `{name}` | {shown} |")
+    st.markdown("\n".join(lines))
 
-        if entry.get("citations"):
-            with st.expander("Sources"):
-                for citation in entry["citations"]:
-                    source = citation.get("source", "Source")
-                    page = citation.get("page")
-                    rank = citation.get("rank")
-                    score = citation.get("score")
-                    pipeline = citation.get("pipeline")
-
-                    label = source
-                    if page:
-                        label += f", page {page}"
-                    if rank:
-                        label += f" · rank {rank}"
-                    # This score decribes retrieval similarity, not confidence in Apollo's answer.
-                    if score is not None:
-                        label += f" · retrieval similarity {score:.2f}"
-                    if pipeline:
-                        label += f" · {pipeline}"
-                    st.write(label)
 
 def edit_fields(action: PendingAction, key_prefix: str) -> dict[str, Any]:
-    # Return edited arguments in the types expected by the action tools.
+    """Return edited arguments in the types expected by the action tools."""
     edited: dict[str, Any] = {}
     for name, original in action.args.items():
         if isinstance(original, bool):
-            # Using an explicit choice so a typo cannot silently become False.
             edited[name] = st.selectbox(
                 name,
                 options=[True, False],
@@ -115,154 +248,212 @@ def edit_fields(action: PendingAction, key_prefix: str) -> dict[str, Any]:
                 key=f"{key_prefix}_{name}",
             )
             continue
-
-        # Give longer action text room to edit across multiple lines.
-        if name in {"body", "details"}:
-            text = st.text_area(
-                name,
-                value="" if original is None else str(original),
-                key=f"{key_prefix}_{name}",
-            )
-        else:
-            text = st.text_input(
-                name,
-                value="" if original is None else str(original),
-                key=f"{key_prefix}_{name}",
-            )
-        edited[name] = coerce_value(original, text)
-    return edited
-
-def main() -> None:
-    st.set_page_config(page_title="Apollo JCF Assistant", page_icon="🛡️", layout="wide")
-    st.title("Apollo JCF Assistant")
-    st.caption("Public safety information with officer review for simulated actions.")
-
-    # Keep the agent session and transcript in session_state because Streamlit reruns after interactions.
-    if "apollo_session" not in st.session_state:
-        st.session_state.apollo_session = ApolloSession()
-        st.session_state.chat_history = []
-        st.session_state.pending_turn = None
-
-    session: ApolloSession = st.session_state.apollo_session
-
-    with st.sidebar:
-        st.caption(f"Conversation: {session.thread_id[:8]}")
-        if session.pending:
-            st.caption("Complete the pending officer review before starting a new conversation.")
-        # A new conversation needs a fresh agent thread and empty chat and review state.
-        if st.button("New conversation", disabled=bool(session.pending)):
-            st.session_state.apollo_session = ApolloSession()
-            st.session_state.chat_history = []
-            st.session_state.pending_turn = None
-            st.rerun()
-
-    for entry in st.session_state.chat_history:
-        render_entry(entry)
-    
-    pending_turn: Turn | None = st.session_state.pending_turn
-    if pending_turn and pending_turn.awaiting_review:
-        st.subheader("Officer review required")
-        st.info("Review each proposed action before it runs.")
-
-        with st.form("officer_review"):
-            decisions: list[dict[str, Any] | None]= []
-
-            #Collects one decision per pending action in the order ApolloSession.review() expects.
-            for index, action in enumerate(pending_turn.pending, start=1):
-                st.markdown(f"#### Review {index}: `{action.name}`")
-                st.write(action.description)
-                st.json(action.args)
-
-                options = [
-                    "Choose a decision",
-                    *[
-                        name
-                        for name in ["approve", "edit", "reject", "respond"]
-                        if name in action.allowed_decisions
-                    ],
-                ]
-                choice = st.selectbox(
-                    "Decision",
-                    options,
-                    key = f"decision_{session.thread_id}_{len(st.session_state.chat_history)}_{index}_{action.name}",
-                )
-
-                # Keep decisions and edited arguments in one form so they are submitted together.
-                edited_args = edit_fields(
-                    action,
-                    f"edit_{session.thread_id}_{len(st.session_state.chat_history)}_{index}_{action.name}",
-                )
-                reason = st.text_input(
-                    "Reason for rejection (if rejecting)",
-                    key = f"reason_{session.thread_id}_{len(st.session_state.chat_history)}_{index}_{action.name}",
-                )
-                response = st.text_input(
-                    "Message to Apollo (if responding)",
-                    key = f"response_{session.thread_id}_{len(st.session_state.chat_history)}_{index}_{action.name}",
-                )
-                st.divider()
-
-                if choice == "Choose a decision":
-                    decisions.append(None)
-                elif choice == "approve":
-                    decisions.append(approve())
-                elif choice == "edit":
-                    decisions.append(edit(action.name, edited_args))
-                elif choice == "reject":
-                    decisions.append(reject(reason))
-                else:
-                    decisions.append(respond(response))
-
-            submitted = st.form_submit_button("Submit review decisions")
-
-        # Preventing the form from resuming Apollo until all actions have a decision.
-        if submitted:
-            if any(decision is None for decision in decisions):
-                st.error("Choose a decision for each pending action before submitting.")
-            elif any(
-                decision["type"] in {"reject", "respond"}
-                and not decision.get("message", "").strip()
-                for decision in decisions
-                if decision is not None
-            ):
-                st.error("Enter a reason or response before submitting.")
-            else:
-                try:
-                    with st.spinner("Resuming after officer review..."):
-                        turn = session.review(
-                            [
-                                decision 
-                                for decision in decisions
-                                if decision is not None
-                            ]
-                        )
-                except Exception:
-                    st.error(f"Could not submit the review. Please try again.")
-                else:
-                    st.session_state.chat_history.append(turn_entry(turn))
-                    st.session_state.pending_turn = turn if turn.awaiting_review else None
-                    st.rerun()
-
-    elif prompt := st.chat_input("Ask Apollo a question"):
-        # Redact the transcript copy; session.ask() separately protects the agent's saved history.
-        display_prompt, _ = redact_text(prompt) # Making display_prompt a string that st.markdown() can display
-        st.session_state.chat_history.append(
-            {"role": "user", "content": display_prompt}
+        widget = st.text_area if name in {"body", "details"} else st.text_input
+        text = widget(
+            name,
+            value="" if original is None else str(original),
+            key=f"{key_prefix}_{name}",
         )
         try:
-            with st.spinner("Apollo is working..."):
-                turn = session.ask(prompt)
+            edited[name] = coerce_value(original, text)
+        except ValueError:
+            st.caption(f"{name} must match the original value's type.")
+            edited[name] = original
+    return edited
+
+
+def _choice_key(thread_id: str, history_length: int, index: int, name: str) -> str:
+    return f"hitl_{thread_id}_{history_length}_{index}_{name}"
+
+
+def render_review_panel(
+    session: ApolloSession | None,
+    pending_turn: Turn | None,
+    history_length: int,
+) -> None:
+    """Dedicated panel: inspect each paused action and choose a review decision."""
+    st.subheader("Officer review")
+    if session is None:
+        st.caption("Review controls appear here once the assistant is connected.")
+        return
+    if not pending_turn or not pending_turn.awaiting_review:
+        st.caption("No action is waiting. Issuing a fine notice, sending an official email, "
+                   "or logging a sighting pauses here until an officer decides.")
+        return
+
+    st.info("Inspect every argument, then click Approve, Edit, Reject, or Respond.")
+    prepared: list[dict[str, Any]] = []
+    for index, action in enumerate(pending_turn.pending, start=1):
+        st.markdown(f"**Review {index}: {action.name}**")
+        if action.description:
+            st.caption(action.description)
+        argument_table(action.args)
+        choice_key = _choice_key(session.thread_id, history_length, index, action.name)
+        columns = st.columns(4)
+        for column, (value, label) in zip(columns, DECISION_BUTTONS, strict=True):
+            if value not in action.allowed_decisions:
+                continue
+            if column.button(label, key=f"{choice_key}_{value}", use_container_width=True):
+                st.session_state[choice_key] = value
+        choice = st.session_state.get(choice_key)
+        if choice:
+            st.caption(f"Selected: {choice}")
+        edited = (
+            edit_fields(action, f"edit_{choice_key}") if choice == "edit" else dict(action.args)
+        )
+        reason = ""
+        response = ""
+        if choice == "reject":
+            reason = st.text_input("Reason for rejection", key=f"reason_{choice_key}")
+        elif choice == "respond":
+            response = st.text_input("Message to Apollo", key=f"response_{choice_key}")
+        prepared.append(
+            {
+                "action": action,
+                "choice": choice,
+                "edited": edited,
+                "reason": reason,
+                "response": response,
+            }
+        )
+        st.divider()
+
+    if st.button("Submit review decisions", type="primary"):
+        try:
+            decisions = [
+                build_decision(
+                    item["choice"],
+                    item["action"],
+                    item["edited"],
+                    item["reason"],
+                    item["response"],
+                )
+                for item in prepared
+            ]
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        try:
+            with st.spinner("Resuming after officer review..."):
+                turn = session.review(decisions)
         except Exception:
-            st.session_state.chat_history.append(
-                {"role": "assistant",
-                 "content": "Could not complete the request. Please try again.",
-                }
-            )
-            st.rerun()
+            st.error("Could not submit the review. Please try again.")
         else:
             st.session_state.chat_history.append(turn_entry(turn))
             st.session_state.pending_turn = turn if turn.awaiting_review else None
             st.rerun()
+
+
+def ensure_session() -> tuple[ApolloSession | None, str | None]:
+    """Create the agent session, or keep the shell open and show a configuration error."""
+    if "chat_history" not in st.session_state:
+        st.session_state.chat_history = []
+        st.session_state.pending_turn = None
+    if "apollo_session" in st.session_state:
+        return st.session_state.apollo_session, None
+    if message := st.session_state.get("apollo_start_failed"):
+        return None, message
+    try:
+        st.session_state.apollo_session = ApolloSession()
+    except Exception as exc:
+        message = str(exc)
+        st.session_state.apollo_start_failed = message
+        return None, message
+    return st.session_state.apollo_session, None
+
+
+def _latest_assistant(history: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for entry in reversed(history):
+        if entry.get("role") == "assistant":
+            return entry
+    return None
+
+
+def render_status(history: list[dict[str, Any]]) -> None:
+    st.markdown("**System status**")
+    latest = _latest_assistant(history)
+    if latest is None:
+        st.badge("Coordinator idle", color="gray")
+        st.badge("No delegation", color="gray")
+        st.badge("No middleware event", color="gray")
+        st.badge("No citations", color="gray")
+        return
+    render_badges(latest)
+
+
+def main() -> None:
+    st.set_page_config(page_title="Apollo JCF Assistant", page_icon="🛡️", layout="wide")
+    st.markdown(PAGE_CSS, unsafe_allow_html=True)
+    st.title("Apollo JCF Assistant")
+    st.caption("Public safety information with officer review for simulated actions.")
+
+    session, session_error = ensure_session()
+    render_status(st.session_state.chat_history)
+
+    with st.sidebar:
+        if session is not None:
+            st.caption(f"Conversation: {session.thread_id[:8]}")
+        if session is not None and session.pending:
+            st.caption("Complete the pending officer review before starting a new conversation.")
+        new_chat_blocked = session is None or bool(session and session.pending)
+        if st.button("New conversation", disabled=new_chat_blocked):
+            try:
+                st.session_state.apollo_session = ApolloSession()
+            except Exception as exc:
+                st.session_state.apollo_start_failed = str(exc)
+                st.session_state.pop("apollo_session", None)
+            else:
+                st.session_state.pop("apollo_start_failed", None)
+                st.session_state.chat_history = []
+                st.session_state.pending_turn = None
+            st.rerun()
+        if session_error and st.button("Retry connection"):
+            st.session_state.pop("apollo_start_failed", None)
+            st.session_state.pop("apollo_session", None)
+            st.rerun()
+
+    chat_col, review_col = st.columns([1.65, 1], gap="large")
+    with chat_col:
+        st.subheader("Conversation")
+        if session_error:
+            st.error(session_error)
+            st.caption(
+                "Copy .env.example to .env and set the Foundry endpoint, key, and deployment."
+            )
+        for entry in st.session_state.chat_history:
+            render_entry(entry)
+    with review_col:
+        render_review_panel(
+            session,
+            st.session_state.pending_turn,
+            len(st.session_state.chat_history),
+        )
+
+    waiting = session is not None and bool(session.pending)
+    prompt = st.chat_input(
+        "Ask Apollo a question",
+        disabled=session is None or waiting,
+    )
+    if session is None or not prompt:
+        return
+    display_prompt, _ = redact_text(prompt)
+    st.session_state.chat_history.append({"role": "user", "content": display_prompt})
+    try:
+        with st.spinner("Apollo is working..."):
+            turn = session.ask(prompt)
+    except Exception:
+        st.session_state.chat_history.append(
+            {
+                "role": "assistant",
+                "content": "Could not complete the request. Please try again.",
+            }
+        )
+        st.rerun()
+    else:
+        st.session_state.chat_history.append(turn_entry(turn))
+        st.session_state.pending_turn = turn if turn.awaiting_review else None
+        st.rerun()
+
 
 if __name__ == "__main__":
     main()

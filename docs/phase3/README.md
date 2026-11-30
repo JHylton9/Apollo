@@ -1,36 +1,45 @@
 # Phase 3: Front-end
 
-Apollo's Phase 3 dashboard provdided a conversational interface to the JCF assistant, source citations, agent activity, and officer review for high-risk actions.
+The dashboard is a light-themed Streamlit app. It shows the conversation, the agent's
+reasoning steps, source citations, and a separate officer-review panel for high-risk actions.
 
+## What the screen contains
 
-## Features
-- Multi-turn chat using `ApolloSession`
-- Activity details for tools calls, specialist delegation, and middleware events
-- Source citations showing document, page when available, retrieval rank, pipeline, and similarity score
-- Officer review controls for pending actions: approve, edit, reject, or respond
-- PII redaction in the displayed chat transcript and agent conversation history
-- Light theme with dark text
+- Multi-turn chat. Each reply shows numbered reasoning steps (delegations and tool calls),
+  then the answer.
+- Status badges for the subagent that ran, any middleware that fired, and each retrieved
+  source (document, page, rank, pipeline, retrieval similarity).
+- A dedicated Officer review panel. Pending actions list every argument in a wrapping table.
+  Approve, Edit, Reject, and Respond are buttons. Edit opens the arguments; reject and
+  respond ask for the officer's text. Nothing runs until every pending action has a decision.
+- Light background, dark text, wrapping copy, and tables that stay inside the column.
 
-The displayed similarity score describes retrieval similarity; it is not a confidence score for the answer.
-
+The similarity badge is retrieval similarity. It is not a confidence score for the answer.
 
 ## Run locally
-1. Install the project dependencies:
-    ```powershell
-    uv sync
 
-2. Copy `.env.example.` to `.env`
+From the project root, with the virtual environment installed:
 
-3. Fill in `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, and
-    `APOLLO_CHAT_DEVELOPMENT` using a working Foundry development.
-    Keep `.env` private; do not commit it.
+```powershell
+uv sync
+Copy-Item .env.example .env
+uv run streamlit run src/apollo/ui/app.py
+```
 
-4. Start the dashboard from the project root:
-    ```powershell
-    uv run streamlit run .\srsc\apollo\ui\app.py
+Set these in `.env` before asking a question:
 
+- `AZURE_OPENAI_ENDPOINT`
+- `AZURE_OPENAI_API_KEY`
+- `APOLLO_CHAT_DEPLOYMENT`
 
-## Known Limits
-- The dashboard requires a working Foundry deployment to answer questions.
-- Citations and activity details depend on the tools and retrieval results for each turn.
-- High-risk actions are simulated and recorded locally; the app does not send real emails.
+Keep `.env` private. Do not commit it.
+
+Ingest the PDFs first (`uv run apollo ingest --pipeline all`) so citations have a collection
+to search.
+
+## Limits
+
+- Answers require a working Foundry deployment. The shell still opens if those variables
+  are missing, and it shows the configuration error instead of a traceback.
+- Citations and badges depend on the tools used in that turn.
+- High-risk actions are simulated and written to a local log. The app does not send email.
