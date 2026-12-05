@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -54,9 +55,16 @@ def _decide(review: dict[str, Any], pending: list[PendingAction]) -> list[dict[s
     return decisions
 
 
+# Unicode dashes some models write in place of "-" (e.g. a non-breaking hyphen in "-59.6%").
+_DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2212"), "-")
+
+
 def _clean(text: str | None) -> str:
-    # Ignore Markdown emphasis and letter case when looking for expected values.
-    return (text or "").replace("*", "").casefold()
+    # Ignore Markdown emphasis, letter case, and typography when looking for expected values.
+    # NFKC turns special spaces into plain ones: gpt-oss writes "St.\u202fAndrew North"
+    # with a narrow no-break space, which would otherwise fail an exact match.
+    text = unicodedata.normalize("NFKC", text or "").translate(_DASHES)
+    return text.replace("*", "").casefold()
 
 
 def _records(actions_dir: Path, kind: str) -> list[dict[str, Any]]:
@@ -173,9 +181,12 @@ def evaluate(
     session_factory: Callable[[], ApolloSession],
     actions_dir: Path,
     on_result: Callable[[CaseResult], None] | None = None,
+    pause: float = 0.0,
 ) -> dict[str, Any]:
     results = []
-    for case in cases:
+    for index, case in enumerate(cases):
+        if index and pause:
+            time.sleep(pause)  # lets a per-minute rate limit refill between cases
         result = run_case(case, session_factory, actions_dir)
         results.append(result)
         if on_result:

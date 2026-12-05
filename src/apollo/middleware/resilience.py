@@ -31,14 +31,30 @@ TRANSIENT_TOOL_ERRORS = (TimeoutError, ConnectionError, sqlite3.OperationalError
 RETRYABLE_TOOLS: list[BaseTool | str] = [tool.name for tool in RETRIEVAL_TOOLS]
 
 
-def _transient(kinds: tuple[type[Exception], ...], what: str) -> Callable[[Exception], bool]:
+def _is_transient_model_error(error: Exception) -> bool:
+    if isinstance(error, TRANSIENT_MODEL_ERRORS):
+        return True
+    # Groq validates tool calls on its server: a call to a tool that does not exist (gpt-oss
+    # once asked for "ask_crime_analyzer" instead of "ask_crime_analyst") comes back as an
+    # HTTP 400. It is a sampling slip, not a bad request, and a second attempt usually works.
+    return isinstance(error, openai.BadRequestError) and "tool call validation failed" in (
+        str(error).casefold()
+    )
+
+
+def _is_transient_tool_error(error: Exception) -> bool:
+    return isinstance(error, TRANSIENT_TOOL_ERRORS)
+
+
+def _transient(is_transient: Callable[[Exception], bool], what: str) -> Callable[[Exception], bool]:
     def should_retry(error: Exception) -> bool:
-        retry = isinstance(error, kinds)
+        retry = is_transient(error)
         if retry:
             logger.warning(
-                "%s failed (%s): transient error, retrying with backoff if attempts remain",
+                "%s failed (%s): transient error, retrying with backoff if attempts remain. %s",
                 what,
                 type(error).__name__,
+                str(error)[:300],  # the provider's reason, e.g. which rate limit and how long
             )
         return retry
 
@@ -62,12 +78,15 @@ def _search_unavailable(error: Exception) -> str:
 
 def build_model_retry_middleware(initial_delay: float = 1.0) -> ModelRetryMiddleware:
     return ModelRetryMiddleware(
-        max_retries=3,  # 4 attempts in all, waiting about 1s, 2s, then 4s
-        retry_on=_transient(TRANSIENT_MODEL_ERRORS, "Model call"),
+        # 6 attempts in all, waiting about 1s, 2s, 4s, 8s, then 16s (~30s in total).
+        # Groq's free plan limits tokens per minute, so a rate-limited call needs time
+        # for the quota to refill; shorter waits just fail again.
+        max_retries=5,
+        retry_on=_transient(_is_transient_model_error, "Model call"),
         on_failure=_model_unavailable,
         backoff_factor=2.0,
         initial_delay=initial_delay,
-        max_delay=10.0,
+        max_delay=30.0,
         jitter=True,
     )
 
@@ -76,7 +95,7 @@ def build_tool_retry_middleware(initial_delay: float = 0.5) -> ToolRetryMiddlewa
     return ToolRetryMiddleware(
         max_retries=2,
         tools=RETRYABLE_TOOLS,
-        retry_on=_transient(TRANSIENT_TOOL_ERRORS, "Tool call"),
+        retry_on=_transient(_is_transient_tool_error, "Tool call"),
         on_failure=_search_unavailable,
         backoff_factor=2.0,
         initial_delay=initial_delay,

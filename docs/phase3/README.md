@@ -28,9 +28,11 @@ uv run streamlit run src/apollo/ui/app.py
 
 Set these in `.env` before asking a question:
 
-- `AZURE_OPENAI_ENDPOINT`
-- `AZURE_OPENAI_API_KEY`
-- `APOLLO_CHAT_DEPLOYMENT`
+- `APOLLO_LLM_PROVIDER`: `groq` (hosted open-weight models), `ollama` (a local model), or
+  `foundry` (Microsoft Foundry).
+- `GROQ_API_KEY` for Groq. Ollama needs no key. Foundry needs `AZURE_OPENAI_ENDPOINT`,
+  `AZURE_OPENAI_API_KEY`, and `APOLLO_CHAT_DEPLOYMENT`.
+- `APOLLO_CHAT_MODEL` (optional) to override the provider's default model.
 
 Keep `.env` private. Do not commit it.
 
@@ -39,7 +41,9 @@ to search.
 
 ## Limits
 
-- Answers require a working Foundry deployment. The shell still opens if those variables
-  are missing, and it shows the configuration error instead of a traceback.
+- Answers require a working model provider. The shell still opens if its settings are
+  missing, and it shows the configuration error instead of a traceback.
+- Groq's free plan has per-minute token limits. Rapid back-to-back questions can hit them;
+  the retry middleware backs off, then reports the service as temporarily unavailable.
 - Citations and badges depend on the tools used in that turn.
 - High-risk actions are simulated and written to a local log. The app does not send email.

@@ -90,3 +90,17 @@ def test_prompt_covers_optional_details_and_dependent_actions() -> None:
     assert "Never send a notification about an action that has not been carried out" in (
         COORDINATOR_PROMPT
     )
+
+
+def test_prompt_answers_personal_questions_without_refusing() -> None:
+    from apollo.agents.coordinator import COORDINATOR_PROMPT
+
+    # gpt-oss refused the spec's PII case outright until the prompt explained redaction.
+    assert "never refuse a request because of it" in COORDINATOR_PROMPT
+    assert "no access to any individual's records" in COORDINATOR_PROMPT
+
+
+def test_crime_analyst_reports_every_compared_change() -> None:
+    from apollo.agents.subagents.specialists import CRIME_ANALYST_PROMPT
+
+    assert "give\n  its percentage change" in CRIME_ANALYST_PROMPT

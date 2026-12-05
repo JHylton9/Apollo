@@ -132,6 +132,9 @@ def evaluate_agents(
     case: Annotated[
         list[str] | None, typer.Option(help="Run only these case ids (repeatable).")
     ] = None,
+    pause: Annotated[
+        float, typer.Option(help="Seconds to wait between cases (for rate-limited providers).")
+    ] = 0.0,
 ) -> None:
     """Run the Phase 2 spec test cases against the live agents and save the evidence."""
     import os
@@ -163,7 +166,7 @@ def evaluate_agents(
         if result.error:
             console.print(f"   [red]error:[/] {result.error}")
 
-    report = phase2.evaluate(cases, ApolloSession, actions_dir, on_result=show)
+    report = phase2.evaluate(cases, ApolloSession, actions_dir, on_result=show, pause=pause)
     # A filtered run must not overwrite the full evaluation used as evidence.
     name = "evaluation" if not case else "evaluation-partial"
     (out_dir / f"{name}.json").write_text(

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+import logging
+from typing import Any, Literal
 
 import streamlit as st
 
@@ -17,18 +18,12 @@ from apollo.agents.session import (
 )
 from apollo.middleware import redact_text
 
-# Light surface, dark text, and wrapping so long legal rows and tool arguments stay in frame.
+logger = logging.getLogger(__name__)
+
+# Colours come from .streamlit/config.toml.
+# Wrapping keeps long legal rows and tool arguments in frame.
 PAGE_CSS = """
 <style>
-  [data-testid="stAppViewContainer"],
-  [data-testid="stHeader"] {
-    background: #ffffff;
-    color: #1f2937;
-  }
-  [data-testid="stSidebar"] {
-    background: #f5f7fa;
-    color: #1f2937;
-  }
   [data-testid="stChatMessage"],
   [data-testid="stMarkdownContainer"],
   [data-testid="stCaptionContainer"],
@@ -54,6 +49,14 @@ PAGE_CSS = """
     white-space: pre-wrap !important;
     word-break: break-word;
     max-width: 100%;
+  }
+  /* Keep the officer review panel in view while the conversation scrolls. */
+  .st-key-review_panel {
+    position: sticky;
+    top: 3.5rem;
+    max-height: calc(100vh - 10rem);
+    overflow-y: auto;
+    padding-right: 0.25rem;
   }
 </style>
 """
@@ -167,7 +170,7 @@ def citation_label(citation: dict[str, Any]) -> str:
     return label
 
 
-def middleware_color(event: dict[str, Any]) -> str:
+def middleware_color(event: dict[str, Any]) -> Literal["red", "green", "orange"]:
     if event.get("middleware") == "HumanInTheLoopMiddleware" and event.get("decision") == "reject":
         return "red"
     if event.get("middleware") == "HumanInTheLoopMiddleware" and event.get("decision") == "approve":
@@ -175,26 +178,31 @@ def middleware_color(event: dict[str, Any]) -> str:
     return "orange"
 
 
+def _badge(label: str, color: str) -> str:
+    safe = label.replace("[", "(").replace("]", ")")
+    return f":{color}-badge[{safe}]"
+
+
+def badge_row(entry: dict[str, Any]) -> str:
+    """Delegation, middleware, and source badges as one line of markdown."""
+    badges = [
+        _badge(subagent_label(delegation["subagent"]), "blue")
+        for delegation in entry.get("delegations") or []
+    ]
+    badges += [
+        _badge(middleware_label(event), middleware_color(event))
+        for event in entry.get("middleware") or []
+    ]
+    badges += [
+        _badge(citation_label(citation), "green") for citation in entry.get("citations") or []
+    ]
+    return " ".join(badges)
+
+
 def render_badges(entry: dict[str, Any]) -> None:
-    """One badge group each for delegation, middleware, and retrieved sources."""
-    delegations = entry.get("delegations") or []
-    if delegations:
-        for item in delegations:
-            st.badge(subagent_label(item["subagent"]), color="blue")
-    else:
-        st.badge("No delegation", color="gray")
-    events = entry.get("middleware") or []
-    if events:
-        for event in events:
-            st.badge(middleware_label(event), color=middleware_color(event))
-    else:
-        st.badge("No middleware event", color="gray")
-    citations = entry.get("citations") or []
-    if citations:
-        for citation in citations:
-            st.badge(citation_label(citation), color="green")
-    else:
-        st.badge("No citations", color="gray")
+    """Show only what happened this turn; an empty row stays hidden."""
+    if row := badge_row(entry):
+        st.markdown(row)
 
 
 def turn_entry(turn: Turn) -> dict[str, Any]:
@@ -219,12 +227,13 @@ def render_entry(entry: dict[str, Any]) -> None:
     with st.chat_message(entry["role"]):
         if entry["role"] == "assistant":
             render_badges(entry)
+            st.markdown(entry["content"])
             steps = reasoning_steps(entry)
             if steps:
-                st.markdown("**Reasoning**")
-                for number, step in enumerate(steps, start=1):
-                    st.markdown(f"{number}. {step}")
-        st.markdown(entry["content"])
+                with st.expander(f"Reasoning ({len(steps)} steps)"):
+                    st.markdown("\n".join(f"{n}. {step}" for n, step in enumerate(steps, 1)))
+        else:
+            st.markdown(entry["content"])
 
 
 def argument_table(args: dict[str, Any]) -> None:
@@ -277,8 +286,10 @@ def render_review_panel(
         st.caption("Review controls appear here once the assistant is connected.")
         return
     if not pending_turn or not pending_turn.awaiting_review:
-        st.caption("No action is waiting. Issuing a fine notice, sending an official email, "
-                   "or logging a sighting pauses here until an officer decides.")
+        st.caption(
+            "No action is waiting. Issuing a fine notice, sending an official email, "
+            "or logging a sighting pauses here until an officer decides."
+        )
         return
 
     st.info("Inspect every argument, then click Approve, Edit, Reject, or Respond.")
@@ -289,15 +300,21 @@ def render_review_panel(
             st.caption(action.description)
         argument_table(action.args)
         choice_key = _choice_key(session.thread_id, history_length, index, action.name)
-        columns = st.columns(4)
-        for column, (value, label) in zip(columns, DECISION_BUTTONS, strict=True):
-            if value not in action.allowed_decisions:
-                continue
-            if column.button(label, key=f"{choice_key}_{value}", use_container_width=True):
-                st.session_state[choice_key] = value
+        allowed = [(v, label) for v, label in DECISION_BUTTONS if v in action.allowed_decisions]
+        for row_start in range(0, len(allowed), 2):
+            columns = st.columns(2)
+            pair = allowed[row_start : row_start + 2]
+            for column, (value, label) in zip(columns, pair, strict=False):
+                selected = st.session_state.get(choice_key) == value
+                if column.button(
+                    label,
+                    key=f"{choice_key}_{value}",
+                    type="primary" if selected else "secondary",
+                    width="stretch",
+                ):
+                    st.session_state[choice_key] = value
+                    st.rerun()
         choice = st.session_state.get(choice_key)
-        if choice:
-            st.caption(f"Selected: {choice}")
         edited = (
             edit_fields(action, f"edit_{choice_key}") if choice == "edit" else dict(action.args)
         )
@@ -337,6 +354,7 @@ def render_review_panel(
             with st.spinner("Resuming after officer review..."):
                 turn = session.review(decisions)
         except Exception:
+            logger.exception("Officer review submission failed")
             st.error("Could not submit the review. Please try again.")
         else:
             st.session_state.chat_history.append(turn_entry(turn))
@@ -369,16 +387,26 @@ def _latest_assistant(history: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
-def render_status(history: list[dict[str, Any]]) -> None:
+def render_status(history: list[dict[str, Any]], session: ApolloSession | None) -> None:
+    """Sidebar summary of the latest turn: who worked, what fired, what was cited."""
     st.markdown("**System status**")
+    if session is None:
+        st.badge("Not connected", color="red")
+        return
+    if session.pending:
+        st.badge("Waiting for officer review", color="orange")
+    else:
+        st.badge("Ready", color="green")
     latest = _latest_assistant(history)
     if latest is None:
-        st.badge("Coordinator idle", color="gray")
-        st.badge("No delegation", color="gray")
-        st.badge("No middleware event", color="gray")
-        st.badge("No citations", color="gray")
         return
-    render_badges(latest)
+    rows = {
+        "Delegation": [subagent_label(d["subagent"]) for d in latest.get("delegations") or []],
+        "Middleware": [middleware_label(e) for e in latest.get("middleware") or []],
+        "Sources": [citation_label(c) for c in latest.get("citations") or []],
+    }
+    for title, items in rows.items():
+        st.caption(f"{title}: " + ("; ".join(items) if items else "none"))
 
 
 def main() -> None:
@@ -388,9 +416,13 @@ def main() -> None:
     st.caption("Public safety information with officer review for simulated actions.")
 
     session, session_error = ensure_session()
-    render_status(st.session_state.chat_history)
 
     with st.sidebar:
+        st.markdown("### 🛡️ Apollo")
+        st.caption("JCF public safety assistant")
+        st.divider()
+        render_status(st.session_state.chat_history, session)
+        st.divider()
         if session is not None:
             st.caption(f"Conversation: {session.thread_id[:8]}")
         if session is not None and session.pending:
@@ -418,11 +450,12 @@ def main() -> None:
         if session_error:
             st.error(session_error)
             st.caption(
-                "Copy .env.example to .env and set the Foundry endpoint, key, and deployment."
+                "Copy .env.example to .env and set APOLLO_LLM_PROVIDER and its key "
+                "(GROQ_API_KEY for Groq; none for a local Ollama model)."
             )
         for entry in st.session_state.chat_history:
             render_entry(entry)
-    with review_col:
+    with review_col, st.container(key="review_panel"):
         render_review_panel(
             session,
             st.session_state.pending_turn,
@@ -442,6 +475,7 @@ def main() -> None:
         with st.spinner("Apollo is working..."):
             turn = session.ask(prompt)
     except Exception:
+        logger.exception("Apollo request failed")
         st.session_state.chat_history.append(
             {
                 "role": "assistant",

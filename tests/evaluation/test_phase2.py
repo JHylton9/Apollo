@@ -143,3 +143,11 @@ def test_report_includes_quarantine_totals(fake_runtime) -> None:
         "90% of the total" in text and "| t | s | 1 | 100 chars | 4 messages, 900 chars |" in text
     )
     assert json.dumps(report)  # the JSON report is serialisable
+
+
+def test_answer_matching_ignores_unicode_spaces_and_dashes() -> None:
+    from apollo.evaluation.phase2 import _clean
+
+    answer = _clean("**St.\u202fAndrew North** fell \u201159.6\u00a0%")
+    assert _clean("St. Andrew North") in answer
+    assert _clean("-59.6 %") in answer

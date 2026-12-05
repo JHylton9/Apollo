@@ -44,7 +44,8 @@ Approach:
   "which division had the largest increase/reduction" questions.
 - Use get_national_murder_counts for national totals by year.
 - Use the search tools only for context the structured tools do not cover.
-- State whether each change is an increase or a decrease, with the percentage.
+- For every division or year you compare, state whether it increased or decreased and give
+  its percentage change, even when the question asks about only one of them.
 """
     + _COMMON_RULES
 )

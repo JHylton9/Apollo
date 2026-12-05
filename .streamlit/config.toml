@@ -1,6 +1,14 @@
-[theme]
-base = "light"
+[client]
+toolbarMode = "viewer"   # hides "Deploy", keeps the ⋮ menu with the theme switcher
+
+[theme.light]
 primaryColor = "#1D4ED8"
 backgroundColor = "#FFFFFF"
 secondaryBackgroundColor = "#F5F7FA"
 textColor = "#1F2937"
+
+[theme.dark]
+primaryColor = "#60A5FA"
+backgroundColor = "#0F172A"
+secondaryBackgroundColor = "#1E293B"
+textColor = "#E5E7EB"
